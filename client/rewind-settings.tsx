@@ -17,6 +17,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { registerStagedRewindPill } from "./rewind-staged-pill";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
@@ -398,10 +399,16 @@ export function RewindSettingsScreen(props: PluginSurfaceProps) {
 }
 
 export function registerRewindClient(client: PluginClientContext) {
-  return client.addSettingsScreen({
+  const removeSettingsScreen = client.addSettingsScreen({
     id: "native-rewind",
     title: "Rewind",
     icon: "RotateCcw",
     Component: RewindSettingsScreen,
   });
+  const removeStagedPill = registerStagedRewindPill(client);
+
+  return () => {
+    removeStagedPill();
+    removeSettingsScreen();
+  };
 }

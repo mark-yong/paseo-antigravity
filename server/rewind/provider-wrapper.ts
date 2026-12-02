@@ -1,22 +1,30 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type {
+  ProviderConfigChanges,
   ProviderConnection,
   ProviderEvent,
   ProviderInput,
+  ProviderPersistence,
   ProviderPrompt,
   ProviderRegistration,
+  ProviderSessionConfig,
 } from "@getpaseo/plugin/server/provider";
 import { RewindTokenSchema, type RewindToken } from "../../shared/rewind";
 import { captureGitTree, isGitRepo, restoreGitTree } from "./git-checkpoint";
 import type { PageManifest, PageRewindStore } from "./page-store";
 import { extractConversationId, resolveConversationDbPath } from "./paths";
 import type { RewindSettingsStore } from "./settings-store";
+import { StagedRewindRegistry } from "./staged-state";
 
 const REVERT_CAPABILITIES = [
   "session.revert.conversation",
   "session.revert.files",
   "session.revert.both",
 ] as const;
+
+const INTERNAL_CLOSE_TIMEOUT_MS = 15_000;
+const INTERNAL_OPEN_TIMEOUT_MS = 95_000;
 
 interface PendingPreTurn {
   clientMessageId: string;
@@ -35,21 +43,45 @@ interface SeenUserMessage {
 
 interface SessionState {
   sessionId: string;
+  innerSessionId: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
+  agentId: string | null;
+  workspaceId: string | null;
+  lastOpenConfig: ProviderSessionConfig;
+  lastPersistence: ProviderPersistence | undefined;
   conversationId: string | null;
   dbPath: string | null;
   gitAvailable: boolean;
   isReplayingHistory: boolean;
+  stagedCutoffTurnIndex: number | null;
+  suppressingStagedReplay: boolean;
   nextTurnIndex: number;
   activeTurnIds: Set<string>;
   pendingPreTurns: Map<string, PendingPreTurn>;
   seenUserMessageIds: Map<string, SeenUserMessage>;
+  userMessageTextByTurnIndex: Map<number, string>;
+  commitInFlight: Promise<void> | null;
+  innerClosed: boolean;
+}
+
+interface PendingInternalOpen {
+  session: SessionState;
+  requestId: string;
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
+
+interface InternalRequestWaiter {
+  innerSessionId?: string;
+  resolve: () => void;
+  reject: (error: Error) => void;
 }
 
 export interface WrapProviderDeps {
   store: PageRewindStore;
   settingsStore: RewindSettingsStore;
+  stagedRewinds?: StagedRewindRegistry;
   checkGitRepo?: (cwd: string) => Promise<boolean>;
 }
 
@@ -73,11 +105,40 @@ function sanitizeErrorMessage(error: unknown, fallback: string): string {
   return error.message.slice(0, 300);
 }
 
+function applyConfigChanges(
+  config: ProviderSessionConfig,
+  changes: ProviderConfigChanges,
+): ProviderSessionConfig {
+  const next: ProviderSessionConfig = { ...config };
+  if (changes.model !== undefined) {
+    next.model = changes.model ?? undefined;
+  }
+  if (changes.mode !== undefined) {
+    next.mode = changes.mode ?? undefined;
+  }
+  if (changes.thinkingOption !== undefined) {
+    next.thinkingOption = changes.thinkingOption ?? undefined;
+  }
+  if (changes.providerOptions !== undefined) {
+    next.providerOptions = { ...changes.providerOptions };
+  }
+  if (changes.settings !== undefined) {
+    next.settings = { ...changes.settings };
+  }
+  return next;
+}
+
+function readOptionalEnvId(env: NodeJS.ProcessEnv, key: string): string | null {
+  const value = env[key]?.trim();
+  return value && value.length > 0 ? value : null;
+}
+
 export function wrapProviderWithRewind(
   inner: ProviderRegistration,
   deps: WrapProviderDeps,
 ): ProviderRegistration {
   const checkGit = deps.checkGitRepo ?? isGitRepo;
+  const stagedRewinds = deps.stagedRewinds ?? new StagedRewindRegistry();
 
   return {
     ...inner,
@@ -98,6 +159,10 @@ export function wrapProviderWithRewind(
 
       const listeners = new Set<(event: ProviderEvent) => void>();
       const sessions = new Map<string, SessionState>();
+      const outerByInner = new Map<string, string>();
+      const suppressedInnerSessions = new Set<string>();
+      const pendingInternalOpens = new Map<string, PendingInternalOpen>();
+      const internalRequestWaiters = new Map<string, InternalRequestWaiter>();
       const activeReverts = new Set<Promise<void>>();
       let closed = false;
 
@@ -140,29 +205,125 @@ export function wrapProviderWithRewind(
         return caps;
       };
 
-      const handleEvent = (rawEvent: ProviderEvent): ProviderEvent => {
+      const bindConversationIdentity = (
+        session: SessionState,
+        persistence: ProviderPersistence,
+        syncTurnCountFromIndex: boolean,
+      ) => {
+        session.lastPersistence = persistence;
+        const cid = extractConversationId(persistence);
+        if (!cid) return;
+
+        if (!session.conversationId) {
+          session.conversationId = cid;
+          session.dbPath = resolveConversationDbPath(cid, {
+            args: launchArgs,
+            env: session.env,
+          });
+          const idx = deps.store.loadSessionIndexSync(cid);
+          if (
+            syncTurnCountFromIndex &&
+            !session.isReplayingHistory &&
+            session.nextTurnIndex === 0 &&
+            idx.lastKnownTurnCount > 0
+          ) {
+            session.nextTurnIndex = idx.lastKnownTurnCount;
+          }
+        }
+        stagedRewinds.updateAgentContext(cid, session.agentId, session.workspaceId);
+      };
+
+      const remapInboundEvent = (rawEvent: ProviderEvent): ProviderEvent | null => {
+        if (
+          (rawEvent.type === "request.completed" || rawEvent.type === "request.failed") &&
+          internalRequestWaiters.has(rawEvent.requestId)
+        ) {
+          const waiter = internalRequestWaiters.get(rawEvent.requestId)!;
+          internalRequestWaiters.delete(rawEvent.requestId);
+          if (waiter.innerSessionId) {
+            pendingInternalOpens.delete(waiter.innerSessionId);
+          }
+          if (rawEvent.type === "request.completed") {
+            waiter.resolve();
+          } else {
+            waiter.reject(
+              new Error(rawEvent.error?.message || "Internal Antigravity request failed"),
+            );
+          }
+          return null;
+        }
+
+        if ("sessionId" in rawEvent) {
+          if (suppressedInnerSessions.has(rawEvent.sessionId)) {
+            if (rawEvent.type === "session.closed") {
+              suppressedInnerSessions.delete(rawEvent.sessionId);
+            }
+            return null;
+          }
+
+          const pendingOpen = pendingInternalOpens.get(rawEvent.sessionId);
+          if (pendingOpen) {
+            if (rawEvent.type === "session.opened" && rawEvent.persistence) {
+              pendingOpen.session.lastPersistence = rawEvent.persistence;
+            } else if (rawEvent.type === "session.persistence") {
+              pendingOpen.session.lastPersistence = rawEvent.persistence;
+            } else if (rawEvent.type === "session.ready") {
+              pendingInternalOpens.delete(rawEvent.sessionId);
+              internalRequestWaiters.delete(pendingOpen.requestId);
+              pendingOpen.resolve();
+            } else if (
+              rawEvent.type === "session.runtime_failed" ||
+              rawEvent.type === "session.closed"
+            ) {
+              pendingInternalOpens.delete(rawEvent.sessionId);
+              internalRequestWaiters.delete(pendingOpen.requestId);
+              if (rawEvent.type === "session.runtime_failed") {
+                suppressedInnerSessions.add(rawEvent.sessionId);
+              }
+              pendingOpen.reject(
+                new Error(
+                  rawEvent.error?.message || "Failed to reopen Antigravity session after rewind",
+                ),
+              );
+            }
+            return null;
+          }
+
+          const mappedSessionId = outerByInner.get(rawEvent.sessionId);
+          const mappedParentSessionId =
+            rawEvent.type === "session.opened" && rawEvent.parentSessionId
+              ? (outerByInner.get(rawEvent.parentSessionId) ?? rawEvent.parentSessionId)
+              : undefined;
+          if (
+            (mappedSessionId && mappedSessionId !== rawEvent.sessionId) ||
+            (rawEvent.type === "session.opened" &&
+              rawEvent.parentSessionId &&
+              mappedParentSessionId !== rawEvent.parentSessionId)
+          ) {
+            if (rawEvent.type === "session.opened") {
+              return {
+                ...rawEvent,
+                sessionId: mappedSessionId ?? rawEvent.sessionId,
+                ...(rawEvent.parentSessionId ? { parentSessionId: mappedParentSessionId } : {}),
+              };
+            }
+            return {
+              ...rawEvent,
+              sessionId: mappedSessionId ?? rawEvent.sessionId,
+            };
+          }
+        }
+
+        return rawEvent;
+      };
+
+      const handleEvent = (rawEvent: ProviderEvent): ProviderEvent | null => {
         if (rawEvent.type === "session.opened") {
           const session = sessions.get(rawEvent.sessionId);
           if (session) {
-            if (!session.conversationId && rawEvent.persistence) {
-              const cid = extractConversationId(rawEvent.persistence);
-              if (cid) {
-                session.conversationId = cid;
-                session.dbPath = resolveConversationDbPath(cid, {
-                  args: launchArgs,
-                  env: session.env,
-                });
-                const idx = deps.store.loadSessionIndexSync(cid);
-                if (
-                  !session.isReplayingHistory &&
-                  session.nextTurnIndex === 0 &&
-                  idx.lastKnownTurnCount > 0
-                ) {
-                  session.nextTurnIndex = idx.lastKnownTurnCount;
-                }
-              }
+            if (rawEvent.persistence) {
+              bindConversationIdentity(session, rawEvent.persistence, true);
             }
-
             const baseCaps = rawEvent.capabilities.filter(
               (cap) => !cap.startsWith("session.revert."),
             );
@@ -178,15 +339,7 @@ export function wrapProviderWithRewind(
         if (rawEvent.type === "session.persistence") {
           const session = sessions.get(rawEvent.sessionId);
           if (session) {
-            const cid = extractConversationId(rawEvent.persistence);
-            if (cid) {
-              session.conversationId = cid;
-              session.dbPath = resolveConversationDbPath(cid, {
-                args: launchArgs,
-                env: session.env,
-              });
-              deps.store.loadSessionIndexSync(cid);
-            }
+            bindConversationIdentity(session, rawEvent.persistence, false);
           }
           return rawEvent;
         }
@@ -195,7 +348,12 @@ export function wrapProviderWithRewind(
           const session = sessions.get(rawEvent.sessionId);
           if (session) {
             session.isReplayingHistory = false;
-            if (session.conversationId) {
+            session.stagedCutoffTurnIndex = null;
+            session.suppressingStagedReplay = false;
+            const hasStaged = session.conversationId
+              ? Boolean(stagedRewinds.get(session.conversationId))
+              : false;
+            if (session.conversationId && !hasStaged) {
               deps.store.updateLastKnownTurnCount(
                 session.conversationId,
                 session.nextTurnIndex,
@@ -228,85 +386,112 @@ export function wrapProviderWithRewind(
           return rawEvent;
         }
 
-        if (rawEvent.type === "timeline.item" && rawEvent.item.type === "user_message") {
+        if (rawEvent.type === "session.usage" || rawEvent.type === "session.metrics") {
           const session = sessions.get(rawEvent.sessionId);
-          if (!session) return rawEvent;
+          if (session && session.isReplayingHistory && session.suppressingStagedReplay) {
+            return null;
+          }
+          return rawEvent;
+        }
 
-          const existing = session.seenUserMessageIds.get(rawEvent.item.id);
-          if (existing) {
+        if (rawEvent.type === "timeline.item") {
+          const session = sessions.get(rawEvent.sessionId);
+          if (session && session.isReplayingHistory && session.suppressingStagedReplay) {
+            return null;
+          }
+
+          if (rawEvent.item.type === "user_message") {
+            if (!session) return rawEvent;
+
+            const existing = session.seenUserMessageIds.get(rawEvent.item.id);
+            if (existing) {
+              session.userMessageTextByTurnIndex.set(existing.turnIndex, rawEvent.item.text);
+              return {
+                ...rawEvent,
+                item: {
+                  ...rawEvent.item,
+                  revertToken: existing.token,
+                },
+              };
+            }
+
+            if (
+              session.isReplayingHistory &&
+              session.stagedCutoffTurnIndex !== null &&
+              session.nextTurnIndex >= session.stagedCutoffTurnIndex
+            ) {
+              session.suppressingStagedReplay = true;
+              return null;
+            }
+
+            const turnIndex = session.nextTurnIndex;
+            session.nextTurnIndex += 1;
+            session.userMessageTextByTurnIndex.set(turnIndex, rawEvent.item.text);
+
+            const msgKey = rawEvent.item.clientMessageId ?? rawEvent.item.id;
+            const pending = !session.isReplayingHistory
+              ? session.pendingPreTurns.get(msgKey)
+              : undefined;
+            let token: RewindToken = {
+              kind: "antigravity-rewind-missing",
+              turnIndex,
+            };
+
+            if (pending && session.conversationId) {
+              session.pendingPreTurns.delete(msgKey);
+              const record = deps.store.bindActiveCheckpointSync(
+                session.conversationId,
+                {
+                  turnIndex,
+                  promptText: pending.promptText || rawEvent.item.text,
+                  createdAt: pending.createdAt,
+                  gitTreeOid: pending.gitTreeOid,
+                  gitHeadOid: pending.gitHeadOid,
+                  manifest: pending.manifest,
+                },
+                pending.pinId,
+                deps.settingsStore.get(),
+              );
+              token = {
+                kind: "antigravity-rewind",
+                conversationId: session.conversationId,
+                checkpointId: record.id,
+                turnIndex,
+              };
+            } else if (session.isReplayingHistory && session.conversationId) {
+              const found = deps.store.findActiveCheckpoint(
+                session.conversationId,
+                turnIndex,
+                rawEvent.item.text,
+              );
+              if (found) {
+                token = {
+                  kind: "antigravity-rewind",
+                  conversationId: session.conversationId,
+                  checkpointId: found.id,
+                  turnIndex,
+                };
+              }
+            } else if (pending) {
+              releasePending(session, msgKey);
+            }
+
+            session.seenUserMessageIds.set(rawEvent.item.id, { turnIndex, token });
             return {
               ...rawEvent,
               item: {
                 ...rawEvent.item,
-                revertToken: existing.token,
+                revertToken: token,
               },
             };
           }
-
-          const turnIndex = session.nextTurnIndex;
-          session.nextTurnIndex += 1;
-
-          const msgKey = rawEvent.item.clientMessageId ?? rawEvent.item.id;
-          const pending = !session.isReplayingHistory
-            ? session.pendingPreTurns.get(msgKey)
-            : undefined;
-          let token: RewindToken = {
-            kind: "antigravity-rewind-missing",
-            turnIndex,
-          };
-
-          if (pending && session.conversationId) {
-            session.pendingPreTurns.delete(msgKey);
-            const record = deps.store.bindActiveCheckpointSync(
-              session.conversationId,
-              {
-                turnIndex,
-                promptText: pending.promptText || rawEvent.item.text,
-                createdAt: pending.createdAt,
-                gitTreeOid: pending.gitTreeOid,
-                gitHeadOid: pending.gitHeadOid,
-                manifest: pending.manifest,
-              },
-              pending.pinId,
-              deps.settingsStore.get(),
-            );
-            token = {
-              kind: "antigravity-rewind",
-              conversationId: session.conversationId,
-              checkpointId: record.id,
-              turnIndex,
-            };
-          } else if (session.isReplayingHistory && session.conversationId) {
-            const found = deps.store.findActiveCheckpoint(
-              session.conversationId,
-              turnIndex,
-              rawEvent.item.text,
-            );
-            if (found) {
-              token = {
-                kind: "antigravity-rewind",
-                conversationId: session.conversationId,
-                checkpointId: found.id,
-                turnIndex,
-              };
-            }
-          } else if (pending) {
-            releasePending(session, msgKey);
-          }
-
-          session.seenUserMessageIds.set(rawEvent.item.id, { turnIndex, token });
-          return {
-            ...rawEvent,
-            item: {
-              ...rawEvent.item,
-              revertToken: token,
-            },
-          };
+          return rawEvent;
         }
 
         if (rawEvent.type === "session.closed") {
           const session = sessions.get(rawEvent.sessionId);
           if (session) {
+            outerByInner.delete(session.innerSessionId);
             releaseAllPending(session);
             sessions.delete(rawEvent.sessionId);
           }
@@ -316,9 +501,127 @@ export function wrapProviderWithRewind(
         return rawEvent;
       };
 
-      const off = core.onEvent((event) => {
-        emit(handleEvent(event));
+      const off = core.onEvent((rawEvent) => {
+        const remapped = remapInboundEvent(rawEvent);
+        if (!remapped) return;
+        const processed = handleEvent(remapped);
+        if (processed) {
+          emit(processed);
+        }
       });
+
+      const closeInnerSession = async (session: SessionState): Promise<void> => {
+        if (session.innerClosed) return;
+        const oldInnerId = session.innerSessionId;
+        const requestId = `internal-rewind-close-${randomUUID()}`;
+        session.innerClosed = true;
+        suppressedInnerSessions.add(oldInnerId);
+        outerByInner.delete(oldInnerId);
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const waitClosed = new Promise<void>((resolve, reject) => {
+          timer = setTimeout(() => {
+            internalRequestWaiters.delete(requestId);
+            reject(new Error("Timed out closing Antigravity session before rewind"));
+          }, INTERNAL_CLOSE_TIMEOUT_MS);
+          timer.unref?.();
+          internalRequestWaiters.set(requestId, {
+            resolve: () => {
+              if (timer) clearTimeout(timer);
+              resolve();
+            },
+            reject: (err) => {
+              if (timer) clearTimeout(timer);
+              reject(err);
+            },
+          });
+        });
+        void waitClosed.catch(() => {});
+
+        try {
+          await core.send({
+            type: "session.close",
+            requestId,
+            sessionId: oldInnerId,
+          });
+          await waitClosed;
+        } catch (error) {
+          if (timer) clearTimeout(timer);
+          internalRequestWaiters.delete(requestId);
+          suppressedInnerSessions.delete(oldInnerId);
+          throw error;
+        }
+      };
+
+      const reopenInnerSessionSkip = async (session: SessionState): Promise<void> => {
+        const newInnerId = randomUUID();
+        const requestId = `internal-rewind-open-${randomUUID()}`;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        const finishOpen = (err?: Error) => {
+          if (timer) clearTimeout(timer);
+          if (err) suppressedInnerSessions.add(newInnerId);
+          const pending = pendingInternalOpens.get(newInnerId);
+          pendingInternalOpens.delete(newInnerId);
+          internalRequestWaiters.delete(requestId);
+          if (pending) {
+            if (err) pending.reject(err);
+            else pending.resolve();
+          }
+        };
+
+        const waitReady = new Promise<void>((resolve, reject) => {
+          timer = setTimeout(() => {
+            finishOpen(new Error("Timed out reopening Antigravity session after rewind"));
+          }, INTERNAL_OPEN_TIMEOUT_MS);
+          timer.unref?.();
+          pendingInternalOpens.set(newInnerId, {
+            session,
+            requestId,
+            resolve: () => {
+              if (timer) clearTimeout(timer);
+              resolve();
+            },
+            reject: (err) => {
+              if (timer) clearTimeout(timer);
+              reject(err);
+            },
+          });
+          internalRequestWaiters.set(requestId, {
+            innerSessionId: newInnerId,
+            resolve: () => {
+              if (timer) clearTimeout(timer);
+              resolve();
+            },
+            reject: (err) => {
+              if (timer) clearTimeout(timer);
+              reject(err);
+            },
+          });
+        });
+        void waitReady.catch(() => {});
+
+        try {
+          await core.send({
+            type: "session.open",
+            requestId,
+            sessionId: newInnerId,
+            config: session.lastOpenConfig,
+            persistence: session.lastPersistence,
+            history: "skip",
+          });
+          await waitReady;
+          if (closed) {
+            throw new Error("Provider is closed.");
+          }
+          session.innerSessionId = newInnerId;
+          session.innerClosed = false;
+          outerByInner.set(newInnerId, session.sessionId);
+        } catch (error) {
+          finishOpen(error instanceof Error ? error : new Error(String(error)));
+          throw error;
+        }
+      };
 
       const executeRevert = async (input: Extract<ProviderInput, { type: "session.revert" }>) => {
         try {
@@ -371,15 +674,30 @@ export function wrapProviderWithRewind(
               restoreGitTree(session.cwd, gitTreeOid, gitHeadOid),
             );
           } else if (input.scope === "conversation") {
-            await deps.store.commitConversationRestore({
+            if (!existsSync(session.dbPath)) {
+              throw new Error("Antigravity conversation database does not exist on disk");
+            }
+            const pinId = deps.store.pinManifest(checkpoint.manifest);
+            const rewoundText =
+              session.userMessageTextByTurnIndex.get(checkpoint.turnIndex) ?? null;
+            const replaced = stagedRewinds.set({
               conversationId,
-              checkpointId,
-              liveDbPath: session.dbPath,
-              cwd: session.cwd,
-              captureBackupGit: false,
-              settings,
+              agentId: session.agentId,
+              workspaceId: session.workspaceId,
+              checkpointId: checkpoint.id,
+              targetTurnIndex: checkpoint.turnIndex,
+              pinId,
+              rewoundText,
+              stagedAt: new Date(deps.store.nowMs()).toISOString(),
             });
+            if (replaced) {
+              deps.store.releasePinnedManifest(replaced.pinId);
+            }
           } else {
+            const existingStaged = stagedRewinds.delete(conversationId);
+            if (existingStaged) {
+              deps.store.releasePinnedManifest(existingStaged.pinId);
+            }
             const gitTreeOid = checkpoint.gitTreeOid!;
             const gitHeadOid = checkpoint.gitHeadOid;
             await deps.store.commitConversationRestore({
@@ -404,6 +722,17 @@ export function wrapProviderWithRewind(
             error: { message: sanitizeErrorMessage(error, "Antigravity rewind failed") },
           });
         }
+      };
+
+      const forwardSessionInput = (
+        input: Exclude<ProviderInput, { type: "catalog" | "sessions" | "session.archive" | "session.unarchive" | "request.cancel" | "session.open" | "session.revert" }>,
+        session: SessionState | undefined,
+      ) => {
+        if (!session) return input;
+        return {
+          ...input,
+          sessionId: session.innerSessionId,
+        };
       };
 
       const wrappedConnection: ProviderConnection = {
@@ -432,33 +761,54 @@ export function wrapProviderWithRewind(
               ...launch?.env,
               ...input.config.env,
             };
+            const agentId = readOptionalEnvId(mergedEnv, "PASEO_AGENT_ID");
+            const workspaceId = readOptionalEnvId(mergedEnv, "PASEO_WORKSPACE_ID");
             const conversationId = extractConversationId(input.persistence);
             const dbPath = conversationId
               ? resolveConversationDbPath(conversationId, { args: launchArgs, env: mergedEnv })
               : null;
             const index = conversationId ? deps.store.loadSessionIndexSync(conversationId) : null;
             const isReplayingHistory = Boolean(conversationId && input.history === "replay");
+            const staged = conversationId ? stagedRewinds.get(conversationId) : undefined;
+            const stagedCutoffTurnIndex =
+              isReplayingHistory && staged ? staged.targetTurnIndex : null;
             const nextTurnIndex = !isReplayingHistory && index ? index.lastKnownTurnCount : 0;
             const gitAvailable = await checkGit(input.config.cwd);
             if (closed) throw new Error("Provider is closed.");
 
+            if (conversationId && staged) {
+              stagedRewinds.updateAgentContext(conversationId, agentId, workspaceId);
+            }
+
             const state: SessionState = {
               sessionId: input.sessionId,
+              innerSessionId: input.sessionId,
               cwd: input.config.cwd,
               env: mergedEnv,
+              agentId,
+              workspaceId,
+              lastOpenConfig: { ...input.config },
+              lastPersistence: input.persistence,
               conversationId,
               dbPath,
               gitAvailable,
               isReplayingHistory,
+              stagedCutoffTurnIndex,
+              suppressingStagedReplay: false,
               nextTurnIndex,
               activeTurnIds: new Set(),
               pendingPreTurns: new Map(),
               seenUserMessageIds: new Map(),
+              userMessageTextByTurnIndex: new Map(),
+              commitInFlight: null,
+              innerClosed: false,
             };
             sessions.set(input.sessionId, state);
+            outerByInner.set(input.sessionId, input.sessionId);
             try {
               await core.send(input);
             } catch (error) {
+              outerByInner.delete(state.innerSessionId);
               releaseAllPending(state);
               sessions.delete(input.sessionId);
               throw error;
@@ -468,7 +818,63 @@ export function wrapProviderWithRewind(
 
           if (input.type === "session.prompt") {
             const session = sessions.get(input.sessionId);
+            if (session?.commitInFlight) {
+              await session.commitInFlight;
+            }
             const settings = await deps.settingsStore.ready();
+
+            if (session && session.conversationId) {
+              const staged = stagedRewinds.get(session.conversationId);
+              if (staged) {
+                const commitTask = (async () => {
+                  await deps.store.waitForIdle();
+                  if (!session.dbPath) {
+                    throw new Error("Antigravity conversation database path is unavailable");
+                  }
+                  let innerClosedDuringCommit = false;
+                  let dbSwapped = false;
+                  try {
+                    await deps.store.commitConversationRestore({
+                      conversationId: session.conversationId!,
+                      checkpointId: staged.checkpointId,
+                      liveDbPath: session.dbPath,
+                      cwd: session.cwd,
+                      captureBackupGit: false,
+                      settings,
+                      beforeAtomicSwap: async () => {
+                        await closeInnerSession(session);
+                        innerClosedDuringCommit = true;
+                      },
+                    });
+                    dbSwapped = true;
+                  } catch (error) {
+                    if (innerClosedDuringCommit && !dbSwapped && !closed) {
+                      await reopenInnerSessionSkip(session).catch(() => undefined);
+                    }
+                    throw error;
+                  }
+
+                  stagedRewinds.delete(session.conversationId!);
+                  deps.store.releasePinnedManifest(staged.pinId);
+                  session.nextTurnIndex = staged.targetTurnIndex;
+                  for (const key of [...session.userMessageTextByTurnIndex.keys()]) {
+                    if (key >= staged.targetTurnIndex) {
+                      session.userMessageTextByTurnIndex.delete(key);
+                    }
+                  }
+                  await reopenInnerSessionSkip(session);
+                })();
+                session.commitInFlight = commitTask;
+                try {
+                  await commitTask;
+                } finally {
+                  if (session.commitInFlight === commitTask) {
+                    session.commitInFlight = null;
+                  }
+                }
+              }
+            }
+
             if (
               session &&
               settings.enabled &&
@@ -506,11 +912,53 @@ export function wrapProviderWithRewind(
             }
 
             try {
-              await core.send(input);
+              await core.send(forwardSessionInput(input, session));
             } catch (error) {
               if (session) releasePending(session, input.prompt.clientMessageId);
               throw error;
             }
+            return;
+          }
+
+          if (input.type === "session.configure") {
+            const session = sessions.get(input.sessionId);
+            if (session?.commitInFlight) {
+              await session.commitInFlight;
+            }
+            if (session) {
+              session.lastOpenConfig = applyConfigChanges(session.lastOpenConfig, input.changes);
+            }
+            await core.send(forwardSessionInput(input, session));
+            return;
+          }
+
+          if (input.type === "session.close") {
+            const session = sessions.get(input.sessionId);
+            if (session?.commitInFlight) {
+              await session.commitInFlight.catch(() => undefined);
+            }
+            if (session?.innerClosed) {
+              outerByInner.delete(session.innerSessionId);
+              releaseAllPending(session);
+              sessions.delete(session.sessionId);
+              emit({ type: "session.closed", sessionId: session.sessionId });
+              emit({ type: "request.completed", requestId: input.requestId });
+              return;
+            }
+            await core.send(forwardSessionInput(input, session));
+            return;
+          }
+
+          if (
+            input.type === "session.interrupt" ||
+            input.type === "session.permission" ||
+            input.type === "session.can_stop_runtime"
+          ) {
+            const session = sessions.get(input.sessionId);
+            if (session?.commitInFlight) {
+              await session.commitInFlight.catch(() => undefined);
+            }
+            await core.send(forwardSessionInput(input, session));
             return;
           }
 
@@ -519,7 +967,22 @@ export function wrapProviderWithRewind(
         async close() {
           if (!closed) {
             closed = true;
-            await Promise.allSettled([...activeReverts]);
+            await Promise.allSettled([
+              ...activeReverts,
+              ...[...sessions.values()]
+                .map((s) => s.commitInFlight)
+                .filter((p): p is Promise<void> => p !== null),
+            ]);
+            for (const waiter of internalRequestWaiters.values()) {
+              waiter.reject(new Error("Provider is closed."));
+            }
+            internalRequestWaiters.clear();
+            for (const pending of pendingInternalOpens.values()) {
+              pending.reject(new Error("Provider is closed."));
+            }
+            pendingInternalOpens.clear();
+            suppressedInnerSessions.clear();
+            outerByInner.clear();
             off();
             listeners.clear();
             for (const session of sessions.values()) {

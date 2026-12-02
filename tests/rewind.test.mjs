@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -34,10 +35,12 @@ export * from ${JSON.stringify(join(pluginRoot, "server/rewind/paths.ts"))};
 export * from ${JSON.stringify(join(pluginRoot, "server/rewind/sqlite-helpers.ts"))};
 export * from ${JSON.stringify(join(pluginRoot, "server/rewind/git-checkpoint.ts"))};
 export * from ${JSON.stringify(join(pluginRoot, "server/rewind/settings-store.ts"))};
+export * from ${JSON.stringify(join(pluginRoot, "server/rewind/staged-state.ts"))};
 export * from ${JSON.stringify(join(pluginRoot, "server/rewind/page-store.ts"))};
 export * from ${JSON.stringify(join(pluginRoot, "server/rewind/provider-wrapper.ts"))};
 export * from ${JSON.stringify(join(pluginRoot, "server/rewind/index.ts"))};
 `;
+const clientBundlePath = join(bundleDir, "client-pill-bundle.mjs");
 
 esbuild.buildSync({
   stdin: { contents: entryCode, resolveDir: pluginRoot, loader: "ts" },
@@ -61,7 +64,18 @@ esbuild.buildSync({
   external: ["node:*"],
 });
 
+esbuild.buildSync({
+  entryPoints: [join(pluginRoot, "client/rewind-staged-pill.ts")],
+  bundle: true,
+  format: "esm",
+  platform: "neutral",
+  target: "es2022",
+  outfile: clientBundlePath,
+  nodePaths: [nodeModulesAlias],
+});
+
 const mod = await import(serverBundlePath);
+const clientPillMod = await import(clientBundlePath);
 await import(contributeBundlePath);
 
 test.after(() => {
@@ -767,6 +781,8 @@ test("registerRewind wires settings, storage-stats RPC, prune-storage RPC, and p
     assert.equal(settingsDef.id, "native-rewind");
     assert.ok(handlers.has("rewind.storage-stats"));
     assert.ok(handlers.has("rewind.prune-storage"));
+    assert.ok(handlers.has("rewind.staged-state"));
+    assert.ok(handlers.has("rewind.cancel-staged"));
 
     const emptyStats = await handlers.get("rewind.storage-stats")({});
     assert.deepEqual(emptyStats, {
@@ -822,6 +838,762 @@ test("registerRewind wires settings, storage-stats RPC, prune-storage RPC, and p
 
     modHandle.dispose();
     assert.equal(unsubscribed, true);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("staged conversation rewind defers DB mutation until prompt, supports cancel & reload, and cleans composer pill", async () => {
+  const fx = createEnvFixture();
+  try {
+    const convId = "44444444-5555-4666-8777-888888888888";
+    const agentId = "agent-staged-1";
+    const workspaceId = "wks_staged_1";
+    const dbPath = join(fx.convDir, `${convId}.db`);
+    let db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA page_size = 32768;");
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, val TEXT NOT NULL);");
+    db.prepare("INSERT INTO steps (idx, val) VALUES (0, 'initial-session')").run();
+
+    execFileSync("git", ["init"], { cwd: fx.cwdDir });
+    execFileSync("git", ["config", "user.email", "mark-yong@users.noreply.github.com"], { cwd: fx.cwdDir });
+    execFileSync("git", ["config", "user.name", "mark-yong"], { cwd: fx.cwdDir });
+    writeFileSync(join(fx.cwdDir, "code.txt"), "file-v0\n");
+    execFileSync("git", ["add", "code.txt"], { cwd: fx.cwdDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: fx.cwdDir });
+
+    let nowMs = 1_765_000_000_000;
+    const settingsState = { ...mod.REWIND_DEFAULTS, captureGitCheckpoints: true, retentionDays: 7 };
+    const stagedRewinds = new mod.StagedRewindRegistry();
+    const handlers = new Map();
+    const serverMod = mod.registerRewind(
+      {
+        registerSettings() {
+          return {
+            read: async () => ({ status: "ready", revision: "r1", values: settingsState }),
+            subscribe: () => () => {},
+          };
+        },
+        handle(contract, handler) {
+          handlers.set(contract.name, handler);
+        },
+      },
+      { env: fx.env, now: () => nowMs },
+    );
+
+    const store = new mod.PageRewindStore({
+      env: fx.env,
+      now: () => nowMs,
+      getProtectedCheckpointIds: () => stagedRewinds.protectedCheckpointIds(),
+    });
+    const settingsStore = {
+      get: () => settingsState,
+      ready: async () => settingsState,
+      onChange: () => () => {},
+      dispose: () => {},
+    };
+
+    const sha256File = (p) => createHash("sha256").update(readFileSync(p)).digest("hex");
+
+    const forwardedInputs = [];
+    const innerSessions = new Map();
+    let emitInner = () => {};
+    let turnCounter = 0;
+
+    const fakeInner = {
+      id: "better-paseo-antigravity",
+      label: "Better Paseo Antigravity",
+      async connect() {
+        return {
+          version: 1,
+          capabilities: ["prompt.message", "session.persistence", "request.cancel"],
+          onEvent(listener) {
+            emitInner = listener;
+            return () => {
+              emitInner = () => {};
+            };
+          },
+          async send(input) {
+            forwardedInputs.push(input);
+            if (input.type === "session.open") {
+              innerSessions.set(input.sessionId, { config: input.config, dbOpen: true });
+              if (!db) {
+                db = new DatabaseSync(dbPath);
+              }
+              if (input.history === "replay") {
+                const replayItems = [];
+                const rows = db.prepare("SELECT idx, val FROM steps ORDER BY idx ASC").all();
+                for (const row of rows) {
+                  if (row.idx === 0) continue;
+                  replayItems.push({ idx: row.idx, val: row.val });
+                }
+                for (const r of replayItems) {
+                  const turnIdx = r.idx - 1;
+                  const text = `Turn ${turnIdx}`;
+                  if (turnIdx === 0) {
+                    emitInner({
+                      type: "timeline.item",
+                      sessionId: input.sessionId,
+                      item: {
+                        type: "user_message",
+                        id: `replay-u-${turnIdx}`,
+                        messageId: `m-${turnIdx}`,
+                        text: "Turn ",
+                      },
+                    });
+                  }
+                  emitInner({
+                    type: "timeline.item",
+                    sessionId: input.sessionId,
+                    item: {
+                      type: "user_message",
+                      id: `replay-u-${turnIdx}`,
+                      messageId: `m-${turnIdx}`,
+                      text,
+                    },
+                  });
+                  emitInner({
+                    type: "timeline.item",
+                    sessionId: input.sessionId,
+                    item: {
+                      type: "assistant_message",
+                      id: `replay-a-${turnIdx}`,
+                      text: `Reply ${turnIdx}`,
+                    },
+                  });
+                  emitInner({
+                    type: "session.usage",
+                    sessionId: input.sessionId,
+                    usage: { inputTokens: 100 + turnIdx, outputTokens: 10 },
+                  });
+                }
+              }
+              emitInner({
+                type: "session.opened",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+                capabilities: ["prompt.message", "session.persistence"],
+                restoration: "core",
+                persistence: { version: 1, data: { sessionId: convId } },
+                cwd: input.config.cwd,
+              });
+              emitInner({
+                type: "session.config",
+                sessionId: input.sessionId,
+                config: {
+                  model: input.config.model,
+                  mode: input.config.mode,
+                  models: [],
+                  modes: [],
+                  thinkingOptions: [],
+                },
+              });
+              emitInner({
+                type: "session.ready",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+              });
+              return;
+            }
+
+            if (input.type === "session.close") {
+              innerSessions.delete(input.sessionId);
+              if (db) {
+                db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+                db.close();
+                db = null;
+              }
+              emitInner({ type: "session.closed", sessionId: input.sessionId });
+              emitInner({ type: "request.completed", requestId: input.requestId });
+              return;
+            }
+
+            if (input.type === "session.configure") {
+              emitInner({ type: "request.completed", requestId: input.requestId });
+              return;
+            }
+
+            if (input.type === "session.interrupt" || input.type === "session.can_stop_runtime") {
+              if (input.type === "session.can_stop_runtime") {
+                emitInner({
+                  type: "session.can_stop_runtime",
+                  requestId: input.requestId,
+                  sessionId: input.sessionId,
+                  canStop: true,
+                });
+              } else {
+                emitInner({ type: "request.completed", requestId: input.requestId });
+              }
+              return;
+            }
+
+            if (input.type === "session.prompt") {
+              turnCounter += 1;
+              const promptText = input.prompt.input.content[0].text;
+              const stepIdx =
+                promptText === "Turn 0"
+                  ? 1
+                  : promptText === "Turn 1"
+                    ? 2
+                    : promptText === "Turn 2"
+                      ? 3
+                      : 2;
+              db.prepare("INSERT OR REPLACE INTO steps (idx, val) VALUES (?, ?)").run(
+                stepIdx,
+                `db-${input.prompt.clientMessageId}`,
+              );
+              const myTurn = `turn-${turnCounter}`;
+              emitInner({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: input.prompt.clientMessageId,
+                  clientMessageId: input.prompt.clientMessageId,
+                  text: promptText,
+                },
+              });
+              emitInner({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "assistant_message",
+                  id: `a-${input.prompt.clientMessageId}`,
+                  text: `Reply ${promptText}`,
+                },
+              });
+              emitInner({
+                type: "session.prompt_result",
+                sessionId: input.sessionId,
+                clientMessageId: input.prompt.clientMessageId,
+                result: { type: "turn", turnId: myTurn },
+              });
+              emitInner({ type: "session.turn", sessionId: input.sessionId, turnId: myTurn, state: "started" });
+              emitInner({ type: "session.turn", sessionId: input.sessionId, turnId: myTurn, state: "completed" });
+            }
+          },
+          async close() {
+            if (db) {
+              db.close();
+              db = null;
+            }
+          },
+        };
+      },
+    };
+
+    const wrapped = mod.wrapProviderWithRewind(fakeInner, {
+      store,
+      settingsStore,
+      stagedRewinds,
+    });
+
+    const events = [];
+    const waitForRequestReply = async (requestId, timeoutMs = 5000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const found = events.find((e) => e.requestId === requestId);
+        if (found) return found;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return undefined;
+    };
+
+    const conn = await wrapped.connect({
+      launch: { command: "/bin/true", args: ["acp"], env: fx.env },
+      versions: [1],
+      capabilities: [
+        "prompt.message",
+        "session.persistence",
+        "session.configure",
+        "session.revert.conversation",
+        "session.revert.files",
+        "session.revert.both",
+      ],
+    });
+    conn.onEvent((e) => events.push(e));
+
+    // Open session with Paseo agent & workspace identity in env
+    await conn.send({
+      type: "session.open",
+      requestId: "open-1",
+      sessionId: "sess-live-1",
+      config: {
+        cwd: fx.cwdDir,
+        env: { PASEO_AGENT_ID: agentId, PASEO_WORKSPACE_ID: workspaceId },
+        model: "model-initial",
+        mode: "default",
+      },
+      history: "skip",
+    });
+
+    for (let i = 0; i < 3; i += 1) {
+      nowMs += 5_000;
+      writeFileSync(join(fx.cwdDir, "code.txt"), `file-turn-${i}\n`);
+      await conn.send({
+        type: "session.prompt",
+        sessionId: "sess-live-1",
+        prompt: {
+          clientMessageId: `c-${i}`,
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: `Turn ${i}` }] },
+        },
+      });
+    }
+    await store.waitForIdle();
+
+    const liveUserItems = events.filter(
+      (e) => e.type === "timeline.item" && e.item.type === "user_message",
+    );
+    assert.equal(liveUserItems.length, 3);
+    assert.equal(store.loadSessionIndexSync(convId).lastKnownTurnCount, 3);
+
+    // Flush WAL so raw .db SHA-256 reflects all committed rows, then record hash before staging.
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    const dbHashBeforeStage = sha256File(dbPath);
+    const forwardedBeforeStage = forwardedInputs.length;
+
+    // 1. Stage conversation rewind at Turn 2 (no DB write!)
+    const stagedUpdates = [];
+    const unsubStaged = stagedRewinds.subscribe((items) => stagedUpdates.push(items));
+
+    await conn.send({
+      type: "session.revert",
+      requestId: "stage-t2",
+      sessionId: "sess-live-1",
+      token: liveUserItems[2].item.revertToken,
+      scope: "conversation",
+    });
+    const stageReply = await waitForRequestReply("stage-t2");
+    assert.equal(stageReply?.type, "request.completed");
+    assert.equal(forwardedInputs.length, forwardedBeforeStage, "staging must not touch core");
+    assert.equal(sha256File(dbPath), dbHashBeforeStage, "staging must leave live DB byte-identical");
+    assert.equal(stagedUpdates.length, 1);
+    assert.equal(stagedUpdates[0][0].agentId, agentId);
+    assert.equal(stagedUpdates[0][0].workspaceId, workspaceId);
+    assert.equal(stagedUpdates[0][0].targetTurnIndex, 2);
+    assert.equal(stagedUpdates[0][0].rewoundText, "Turn 2");
+    assert.equal((await store.getStorageStats()).backupCount, 0);
+
+    // Simulate Paseo reopen with history: "replay" -> must filter out Turn 2+!
+    events.length = 0;
+    await conn.send({
+      type: "session.open",
+      requestId: "reopen-staged-t2",
+      sessionId: "sess-replay-t2",
+      config: {
+        cwd: fx.cwdDir,
+        env: { PASEO_AGENT_ID: agentId, PASEO_WORKSPACE_ID: workspaceId },
+      },
+      persistence: { version: 1, data: { sessionId: convId } },
+      history: "replay",
+    });
+
+    const replayUsersT2 = events.filter(
+      (e) => e.type === "timeline.item" && e.item.type === "user_message",
+    );
+    const replayAssistantsT2 = events.filter(
+      (e) => e.type === "timeline.item" && e.item.type === "assistant_message",
+    );
+    const replayUsagesT2 = events.filter((e) => e.type === "session.usage");
+    assert.deepEqual(
+      replayUsersT2.map((e) => e.item.text),
+      ["Turn ", "Turn 0", "Turn 1"],
+      "Turn 2 user message must be suppressed",
+    );
+    assert.deepEqual(
+      replayAssistantsT2.map((e) => e.item.text),
+      ["Reply 0", "Reply 1"],
+      "Turn 2 assistant reply must be suppressed",
+    );
+    assert.equal(replayUsagesT2.length, 2, "Turn 2 usage must be suppressed");
+    assert.equal(
+      store.loadSessionIndexSync(convId).lastKnownTurnCount,
+      3,
+      "session.ready during staged replay must not clobber lastKnownTurnCount",
+    );
+
+    // 2. Re-stage earlier to Turn 1 while Turn 2 was staged
+    await conn.send({
+      type: "session.revert",
+      requestId: "stage-t1",
+      sessionId: "sess-replay-t2",
+      token: replayUsersT2[2].item.revertToken,
+      scope: "conversation",
+    });
+    assert.equal((await waitForRequestReply("stage-t1"))?.type, "request.completed");
+    assert.equal(stagedRewinds.get(convId)?.targetTurnIndex, 1);
+
+    events.length = 0;
+    await conn.send({
+      type: "session.open",
+      requestId: "reopen-staged-t1",
+      sessionId: "sess-replay-t1",
+      config: {
+        cwd: fx.cwdDir,
+        env: { PASEO_AGENT_ID: agentId, PASEO_WORKSPACE_ID: workspaceId },
+      },
+      persistence: { version: 1, data: { sessionId: convId } },
+      history: "replay",
+    });
+    const replayUsersT1 = events.filter(
+      (e) => e.type === "timeline.item" && e.item.type === "user_message",
+    );
+    assert.deepEqual(
+      replayUsersT1.map((e) => e.item.text),
+      ["Turn ", "Turn 0"],
+    );
+
+    // 3. Test retention protection for staged checkpoint, then Cancel & full reload
+    nowMs += 10 * 86_400_000;
+    await store.pruneStorage("expired", settingsState);
+    assert.ok(
+      store.findActiveCheckpoint(convId, 1),
+      "staged checkpoint must be protected from expired retention pruning",
+    );
+
+    // Cancel staged rewind and verify full history replays back
+    const canceled = stagedRewinds.delete(convId);
+    assert.ok(canceled);
+    assert.equal(canceled.rewoundText, "Turn 1");
+    store.releasePinnedManifest(canceled.pinId);
+
+    events.length = 0;
+    await conn.send({
+      type: "session.open",
+      requestId: "reopen-canceled",
+      sessionId: "sess-replay-full",
+      config: {
+        cwd: fx.cwdDir,
+        env: { PASEO_AGENT_ID: agentId, PASEO_WORKSPACE_ID: workspaceId },
+      },
+      persistence: { version: 1, data: { sessionId: convId } },
+      history: "replay",
+    });
+    const fullUsersAfterCancel = events.filter(
+      (e) => e.type === "timeline.item" && e.item.type === "user_message",
+    );
+    assert.deepEqual(
+      fullUsersAfterCancel.map((e) => e.item.text),
+      ["Turn ", "Turn 0", "Turn 1", "Turn 2"],
+    );
+    assert.equal(sha256File(dbPath), dbHashBeforeStage, "canceled rewind never modified DB");
+
+    // 4. Test pure helper + client pill controller + server RPC cancel wiring
+    assert.equal(mod.shouldClearComposerOnCancel("Turn 1", "Turn 1"), true);
+    assert.equal(mod.shouldClearComposerOnCancel("Turn 1 edited", "Turn 1"), false);
+    assert.equal(mod.shouldClearComposerOnCancel("prior draft", "Turn 1"), false);
+    assert.equal(mod.shouldClearComposerOnCancel("anything", null), false);
+
+    let subCb;
+    const pillCalls = [];
+    const pillUpdates = [];
+    const pillRemovals = [];
+    const reloadedAgents = [];
+    let composerPrompt = "Turn 1";
+    let registeredSlash;
+    const mockClient = {
+      paseo: {
+        agents: {
+          ref(id) {
+            return {
+              async reload() {
+                reloadedAgents.push(id);
+                return null;
+              },
+            };
+          },
+        },
+      },
+      subscribe(_contract, _input, onEvent) {
+        subCb = onEvent;
+        return () => {};
+      },
+      addComposerPill(contrib) {
+        pillCalls.push(contrib);
+        return {
+          update(patch) {
+            pillUpdates.push(patch);
+          },
+          remove() {
+            pillRemovals.push(contrib.id);
+          },
+        };
+      },
+      addSlashCommand(cmd) {
+        registeredSlash = cmd;
+        return () => {};
+      },
+      composers() {
+        return [
+          {
+            prompt: composerPrompt,
+            setPrompt(next) {
+              composerPrompt = next;
+            },
+          },
+        ];
+      },
+      async rpc(_contract, input) {
+        assert.equal(input.agentId, agentId);
+        return { canceled: true, rewoundText: "Turn 1" };
+      },
+    };
+    const cleanupPill = clientPillMod.registerStagedRewindPill(mockClient);
+    subCb({
+      items: [
+        {
+          agentId,
+          workspaceId,
+          conversationId: convId,
+          checkpointId: "cp-1",
+          targetTurnIndex: 1,
+          rewoundText: "Turn 1",
+          stagedAt: new Date(nowMs).toISOString(),
+        },
+      ],
+    });
+    assert.equal(pillCalls.length, 1);
+    assert.equal(pillCalls[0].button.label, "Cancel rewind (turn #2)");
+    await pillCalls[0].button.behavior.onPress();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(composerPrompt, "", "unedited rewound text cleared on cancel");
+    assert.deepEqual(reloadedAgents, [agentId]);
+
+    // Edited composer prompt stays untouched when /cancel-rewind runs
+    composerPrompt = "my custom draft";
+    await registeredSlash.onSubmit({ agent: { id: agentId } });
+    assert.equal(composerPrompt, "my custom draft");
+    subCb({ items: [] });
+    assert.deepEqual(pillRemovals, [`staged-rewind-${agentId}`]);
+    cleanupPill();
+
+    // Verify server RPC & subscription handler wiring via registerRewind
+    const pushedEvents = [];
+    const abortCtrl = new AbortController();
+    const subReturn = handlers.get("rewind.staged-state")(
+      {},
+      {
+        signal: abortCtrl.signal,
+        push: async (ev) => pushedEvents.push(ev),
+      },
+    );
+    assert.equal(subReturn, undefined, "subscription handler must be synchronous returning void");
+    assert.deepEqual(pushedEvents, [{ items: [] }]);
+    abortCtrl.abort();
+    assert.deepEqual(await handlers.get("rewind.cancel-staged")({ agentId }), {
+      canceled: false,
+      rewoundText: null,
+    });
+
+    // 5. Stage Turn 1 on fresh reopened session, configure model/mode, test failing-first commit-on-send, then real commit-on-send
+    const cpAfterPrune = store.findActiveCheckpoint(convId, 0);
+    assert.equal(cpAfterPrune, null, "expired prune removed old unstaged Turn 0/2 while preserving Turn 1");
+    const cp1Kept = store.findActiveCheckpoint(convId, 1);
+    assert.ok(cp1Kept, "Turn 1 stayed protected and restorable");
+
+    const tok1 = {
+      kind: "antigravity-rewind",
+      conversationId: convId,
+      checkpointId: cp1Kept.id,
+      turnIndex: 1,
+    };
+    await conn.send({
+      type: "session.revert",
+      requestId: "stage-for-commit",
+      sessionId: "sess-replay-full",
+      token: tok1,
+      scope: "conversation",
+    });
+    assert.equal((await waitForRequestReply("stage-for-commit"))?.type, "request.completed");
+
+    // Reopen session staged at Turn 1
+    events.length = 0;
+    await conn.send({
+      type: "session.open",
+      requestId: "reopen-before-commit",
+      sessionId: "sess-commit",
+      config: {
+        cwd: fx.cwdDir,
+        env: { PASEO_AGENT_ID: agentId, PASEO_WORKSPACE_ID: workspaceId },
+        model: "model-before",
+        mode: "default",
+      },
+      persistence: { version: 1, data: { sessionId: convId } },
+      history: "replay",
+    });
+
+    // Change model & mode while staged -> must carry across internal history: "skip" reopen!
+    await conn.send({
+      type: "session.configure",
+      requestId: "cfg-while-staged",
+      sessionId: "sess-commit",
+      changes: { model: "model-updated", mode: "plan" },
+    });
+
+    // 5a. Failing-first commit-on-send: corrupt a chunk in cp1Kept before sending prompt!
+    const badHash = cp1Kept.manifest.pages[cp1Kept.manifest.pages.length - 1];
+    const badPath = join(store.rootDir, "chunks", badHash.slice(0, 2), `${badHash}.z`);
+    const savedBadChunk = readFileSync(badPath);
+    writeFileSync(badPath, Buffer.from("bad-chunk"));
+    const inputsBeforeFailedPrompt = forwardedInputs.length;
+
+    await assert.rejects(
+      () =>
+        conn.send({
+          type: "session.prompt",
+          sessionId: "sess-commit",
+          prompt: {
+            clientMessageId: "c-should-fail",
+            delivery: "auto",
+            input: { type: "message", content: [{ type: "text", text: "Should fail" }] },
+          },
+        }),
+      /Corrupt compressed chunk|hash mismatch/i,
+    );
+    assert.equal(
+      forwardedInputs.length,
+      inputsBeforeFailedPrompt,
+      "corrupt chunk fails BEFORE closing inner session or forwarding prompt",
+    );
+    assert.ok(stagedRewinds.get(convId), "failed commit keeps staged rewind intact");
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM steps").get().c, 4, "DB untouched on failed commit");
+
+    // Restore chunk and verify real commit-on-send!
+    writeFileSync(badPath, savedBadChunk);
+    events.length = 0;
+    forwardedInputs.length = 0;
+
+    nowMs += 1000;
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "sess-commit",
+      prompt: {
+        clientMessageId: "c-replacement-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Replacement 1" }] },
+      },
+    });
+    await store.waitForIdle();
+
+    // Verify exact inner lifecycle: close("sess-commit") -> open(newInnerId, history:"skip", updated model/mode) -> prompt(newInnerId)
+    assert.equal(forwardedInputs.length, 3);
+    assert.equal(forwardedInputs[0].type, "session.close");
+    assert.equal(forwardedInputs[0].sessionId, "sess-commit");
+    assert.equal(forwardedInputs[1].type, "session.open");
+    assert.notEqual(forwardedInputs[1].sessionId, "sess-commit");
+    assert.equal(forwardedInputs[1].history, "skip");
+    assert.equal(forwardedInputs[1].config.model, "model-updated");
+    assert.equal(forwardedInputs[1].config.mode, "plan");
+    assert.equal(forwardedInputs[2].type, "session.prompt");
+    assert.equal(forwardedInputs[2].sessionId, forwardedInputs[1].sessionId);
+
+    const newInnerId = forwardedInputs[1].sessionId;
+    assert.equal(
+      events.some((e) => e.sessionId === newInnerId),
+      false,
+      "innerSessionId must never leak to outer events",
+    );
+    assert.equal(
+      events.filter((e) => e.type === "session.opened" || e.type === "session.ready").length,
+      0,
+      "internal reopen events must be hidden from Paseo",
+    );
+
+    const replacementUser = events.find(
+      (e) => e.type === "timeline.item" && e.item.type === "user_message",
+    );
+    assert.equal(replacementUser?.sessionId, "sess-commit");
+    assert.equal(replacementUser?.item.revertToken.turnIndex, 1);
+
+    // Verify DB now has initial-session (idx 0), Turn 0 (idx 1), Replacement 1 (idx 2) - NO Turn 1 old / Turn 2!
+    const finalRows = db.prepare("SELECT idx, val FROM steps ORDER BY idx ASC").all();
+    assert.deepEqual(
+      finalRows.map((r) => r.val),
+      ["initial-session", "db-c-0", "db-c-replacement-1"],
+    );
+    assert.equal((await store.getStorageStats()).backupCount, 1);
+    assert.equal(stagedRewinds.get(convId), undefined);
+
+    // 6. Verify files leaves staged rewind intact & both clears it
+    await conn.send({
+      type: "session.revert",
+      requestId: "stage-rep-1",
+      sessionId: "sess-commit",
+      token: replacementUser.item.revertToken,
+      scope: "conversation",
+    });
+    assert.equal((await waitForRequestReply("stage-rep-1"))?.type, "request.completed");
+    assert.ok(stagedRewinds.get(convId));
+
+    // Modify file on disk and revert files-only to Replacement 1's snapshot (reverts file while keeping staged rewind!)
+    const repCp = store.findCheckpointById(convId, replacementUser.item.revertToken.checkpointId);
+    assert.ok(repCp?.gitTreeOid);
+    writeFileSync(join(fx.cwdDir, "code.txt"), "dirty-v2\n");
+    await conn.send({
+      type: "session.revert",
+      requestId: "rev-files-only",
+      sessionId: "sess-commit",
+      token: replacementUser.item.revertToken,
+      scope: "files",
+    });
+    assert.equal((await waitForRequestReply("rev-files-only"))?.type, "request.completed");
+    assert.equal(readFileSync(join(fx.cwdDir, "code.txt"), "utf8"), "file-turn-2\n");
+    assert.ok(stagedRewinds.get(convId), "scope: files must keep staged conversation rewind");
+
+    // Immediate scope: "both" clears prior staged conversation rewind and restores DB + files
+    writeFileSync(join(fx.cwdDir, "code.txt"), "dirty-before-both\n");
+    await conn.send({
+      type: "session.revert",
+      requestId: "rev-both-clears-staged",
+      sessionId: "sess-commit",
+      token: replacementUser.item.revertToken,
+      scope: "both",
+    });
+    assert.equal((await waitForRequestReply("rev-both-clears-staged"))?.type, "request.completed");
+    assert.equal(stagedRewinds.get(convId), undefined, "scope: both clears staged rewind");
+    assert.equal(readFileSync(join(fx.cwdDir, "code.txt"), "utf8"), "file-turn-2\n");
+
+    // Also verify registerRewind pruneStorage("all") clears any active staged rewind cleanly via RPC handler
+    const regEvents = [];
+    const regAbort = new AbortController();
+    handlers.get("rewind.staged-state")(
+      {},
+      {
+        signal: regAbort.signal,
+        push: async (ev) => regEvents.push(ev),
+      },
+    );
+    await handlers.get("rewind.prune-storage")({ mode: "all" });
+    regAbort.abort();
+    assert.equal(regEvents[0].items.length, 0);
+
+    // Verify subsequent session.can_stop_runtime and session.close forward to newInnerId and remap back to sess-commit
+    forwardedInputs.length = 0;
+    await conn.send({
+      type: "session.can_stop_runtime",
+      requestId: "can-stop-1",
+      sessionId: "sess-commit",
+    });
+    assert.equal(forwardedInputs[0].sessionId, newInnerId);
+    assert.equal(events.find((e) => e.requestId === "can-stop-1")?.sessionId, "sess-commit");
+
+    forwardedInputs.length = 0;
+    await conn.send({
+      type: "session.close",
+      requestId: "close-outer",
+      sessionId: "sess-commit",
+    });
+    assert.equal(forwardedInputs[0].sessionId, newInnerId);
+    assert.equal(
+      events.some((e) => e.type === "session.closed" && e.sessionId === "sess-commit"),
+      true,
+    );
+
+    unsubStaged();
+    serverMod.dispose();
+    await conn.close();
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }

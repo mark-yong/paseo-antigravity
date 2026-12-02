@@ -1,4 +1,4 @@
-import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const REWIND_DEFAULTS = {
@@ -95,6 +95,45 @@ export const rewindPruneStorageRpc = defineRpc({
     freedBytes: z.number().int().nonnegative(),
   }),
 });
+
+export const StagedRewindItemSchema = z.object({
+  agentId: z.string().min(1),
+  workspaceId: z.string().min(1).nullable(),
+  conversationId: z.string().min(1),
+  checkpointId: z.string().min(1),
+  targetTurnIndex: z.number().int().nonnegative(),
+  rewoundText: z.string().nullable(),
+  stagedAt: z.string(),
+});
+
+export type StagedRewindItem = z.output<typeof StagedRewindItemSchema>;
+
+export const rewindStagedStateSubscription = defineSubscription({
+  name: "rewind.staged-state",
+  input: z.object({}),
+  event: z.object({
+    items: z.array(StagedRewindItemSchema),
+  }),
+});
+
+export const rewindCancelStagedRpc = defineRpc({
+  name: "rewind.cancel-staged",
+  input: z.object({
+    agentId: z.string().min(1).optional(),
+    conversationId: z.string().min(1).optional(),
+  }),
+  output: z.object({
+    canceled: z.boolean(),
+    rewoundText: z.string().nullable(),
+  }),
+});
+
+export function shouldClearComposerOnCancel(
+  currentPrompt: string,
+  rewoundText: string | null,
+): boolean {
+  return rewoundText !== null && currentPrompt === rewoundText;
+}
 
 export type ParseIntResult =
   | { ok: true; value: number }

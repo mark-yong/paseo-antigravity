@@ -70,6 +70,7 @@ export interface PageRewindStoreOptions {
   env?: NodeJS.ProcessEnv;
   procRoot?: string;
   now?: () => number;
+  getProtectedCheckpointIds?: () => ReadonlySet<string>;
 }
 
 export interface StorageStats {
@@ -124,6 +125,7 @@ export class PageRewindStore {
   private readonly tmpDir: string;
   private readonly procRoot: string | undefined;
   private readonly now: () => number;
+  private readonly getProtectedCheckpointIds: (() => ReadonlySet<string>) | undefined;
   private readonly sessionsCache = new Map<string, SessionIndex>();
   private readonly pinnedManifests = new Map<string, PageManifest>();
   private lockQueue: Promise<void> = Promise.resolve();
@@ -136,6 +138,7 @@ export class PageRewindStore {
     this.tmpDir = join(this.rootDir, "tmp");
     this.procRoot = options.procRoot;
     this.now = options.now ?? (() => Date.now());
+    this.getProtectedCheckpointIds = options.getProtectedCheckpointIds;
   }
 
   nowMs(): number {
@@ -153,6 +156,12 @@ export class PageRewindStore {
 
   async waitForIdle(): Promise<void> {
     await this.lockQueue.catch(() => undefined);
+  }
+
+  pinManifest(manifest: PageManifest): string {
+    const pinId = randomUUID();
+    this.pinnedManifests.set(pinId, manifest);
+    return pinId;
   }
 
   releasePinnedManifest(pinId: string): void {
@@ -535,7 +544,6 @@ export class PageRewindStore {
           gitHeadOid: backupGit?.gitHeadOid ?? null,
           manifest: backupManifest,
         };
-        session.backups.push(backupRecord);
 
         if (input.beforeAtomicSwap) {
           await input.beforeAtomicSwap();
@@ -546,6 +554,7 @@ export class PageRewindStore {
         await unlinkIfExists(`${input.liveDbPath}-shm`);
         await rename(stagingPath, input.liveDbPath);
 
+        session.backups.push(backupRecord);
         session.activeCheckpoints = session.activeCheckpoints.filter(
           (cp) => cp.turnIndex < target.turnIndex,
         );
@@ -678,6 +687,12 @@ export class PageRewindStore {
     settings: RewindSettings,
     protectedIds: ReadonlySet<string>,
   ): Promise<PruneResult> {
+    const mergedProtected = new Set<string>(protectedIds);
+    const extraProtected = this.getProtectedCheckpointIds?.();
+    if (extraProtected) {
+      for (const id of extraProtected) mergedProtected.add(id);
+    }
+
     const sessions = await this.loadAllSessionIndexesUnlocked();
     const dirtySessions = new Set<SessionIndex>();
     const cutoffMs = this.now() - settings.retentionDays * 86_400_000;
@@ -689,7 +704,7 @@ export class PageRewindStore {
       const nextCps: CheckpointRecord[] = [];
       for (const cp of session.activeCheckpoints) {
         const ts = Date.parse(cp.createdAt);
-        if (Number.isFinite(ts) && ts < cutoffMs && !protectedIds.has(cp.id)) {
+        if (Number.isFinite(ts) && ts < cutoffMs && !mergedProtected.has(cp.id)) {
           removedCheckpoints += 1;
           dirtySessions.add(session);
         } else {
@@ -701,7 +716,7 @@ export class PageRewindStore {
       const nextBackups: BackupRecord[] = [];
       for (const bkp of session.backups) {
         const ts = Date.parse(bkp.createdAt);
-        if (Number.isFinite(ts) && ts < cutoffMs && !protectedIds.has(bkp.id)) {
+        if (Number.isFinite(ts) && ts < cutoffMs && !mergedProtected.has(bkp.id)) {
           removedBackups += 1;
           dirtySessions.add(session);
         } else {
@@ -719,7 +734,7 @@ export class PageRewindStore {
         const dropIds = new Set<string>();
         for (const cp of session.activeCheckpoints) {
           if (remaining <= settings.maxCheckpointsPerSession) break;
-          if (protectedIds.has(cp.id)) continue;
+          if (mergedProtected.has(cp.id)) continue;
           dropIds.add(cp.id);
           remaining -= 1;
           removedCheckpoints += 1;
@@ -737,7 +752,7 @@ export class PageRewindStore {
         const dropIds = new Set<string>();
         for (const bkp of session.backups) {
           if (remaining <= maxBackups) break;
-          if (protectedIds.has(bkp.id)) continue;
+          if (mergedProtected.has(bkp.id)) continue;
           dropIds.add(bkp.id);
           remaining -= 1;
           removedBackups += 1;
@@ -770,7 +785,7 @@ export class PageRewindStore {
       const queue: Evictable[] = [];
       for (const session of sessions) {
         for (const bkp of session.backups) {
-          if (protectedIds.has(bkp.id)) continue;
+          if (mergedProtected.has(bkp.id)) continue;
           const ts = Date.parse(bkp.createdAt);
           queue.push({
             session,
@@ -782,7 +797,7 @@ export class PageRewindStore {
           });
         }
         for (const cp of session.activeCheckpoints) {
-          if (protectedIds.has(cp.id)) continue;
+          if (mergedProtected.has(cp.id)) continue;
           const ts = Date.parse(cp.createdAt);
           queue.push({
             session,
