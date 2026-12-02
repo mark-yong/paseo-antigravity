@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { messages } from "./client/messages";
+import { registerRewindClient } from "./client/rewind-settings";
 import { PluginSettingsScreen } from "./client/settings-screen";
 
 export default function contribute(client: PluginClientContext) {
@@ -9,8 +10,10 @@ export default function contribute(client: PluginClientContext) {
     icon: "SlidersHorizontal",
     Component: PluginSettingsScreen,
   });
+  const removeRewindSettings = registerRewindClient(client);
 
   return () => {
+    removeRewindSettings();
     removeSettings();
   };
 }
