@@ -103,3 +103,19 @@ export function resolveConversationDbPath(
   if (!dir) return null;
   return safeJoin(dir, `${conversationId}.db`);
 }
+
+export function resolveConversationPbPath(
+  conversationId: string,
+  options: { args?: readonly string[]; env?: NodeJS.ProcessEnv } = {},
+): string | null {
+  if (!isValidUuid(conversationId)) return null;
+  if (options.args && hasCustomDirectoryArgs(options.args)) return null;
+  const dir = resolveConversationsDir(options.env ?? process.env);
+  if (!dir) return null;
+  return safeJoin(dir, `${conversationId}.pb`);
+}
+
+export function siblingPbPathForDb(dbPath: string): string | null {
+  if (!dbPath.endsWith(".db")) return null;
+  return `${dbPath.slice(0, -3)}.pb`;
+}

@@ -13,8 +13,17 @@ import type {
 import { RewindTokenSchema, type RewindToken } from "../../shared/rewind";
 import { captureGitTree, isGitRepo, restoreGitTree } from "./git-checkpoint";
 import type { PageManifest, PageRewindStore } from "./page-store";
-import { extractConversationId, resolveConversationDbPath } from "./paths";
+import {
+  extractConversationId,
+  resolveConversationDbPath,
+  resolveConversationPbPath,
+} from "./paths";
 import type { RewindSettingsStore } from "./settings-store";
+import {
+  inspectSplitBrainStorage,
+  SplitBrainStorageError,
+  type SplitBrainStorageInfo,
+} from "./sqlite-helpers";
 import { StagedRewindRegistry } from "./staged-state";
 
 const REVERT_CAPABILITIES = [
@@ -52,8 +61,13 @@ interface SessionState {
   lastPersistence: ProviderPersistence | undefined;
   conversationId: string | null;
   dbPath: string | null;
+  pbPath: string | null;
   gitAvailable: boolean;
   isReplayingHistory: boolean;
+  expectedTurnCountBeforeReplay: number;
+  splitBrainInfo: SplitBrainStorageInfo | null;
+  replayDropGuard: { expectedTurns: number; replayedTurns: number } | null;
+  guardNoticeEmitted: boolean;
   stagedCutoffTurnIndex: number | null;
   suppressingStagedReplay: boolean;
   nextTurnIndex: number;
@@ -187,9 +201,39 @@ export function wrapProviderWithRewind(
         session.pendingPreTurns.clear();
       };
 
+      const emitGuardNoticeIfNeeded = (session: SessionState) => {
+        if (session.guardNoticeEmitted) return;
+        if (session.splitBrainInfo) {
+          session.guardNoticeEmitted = true;
+          emit({
+            type: "session.notice",
+            sessionId: session.sessionId,
+            notice: {
+              id: "antigravity-rewind-split-brain",
+              severity: "warning",
+              title: `Antigravity split-brain storage detected (${session.splitBrainInfo.pbBytes} B .pb alongside a 0-step .db file); this session may have resumed without earlier context. Native rewind checkpoints are paused to protect existing history.`,
+            },
+          });
+          return;
+        }
+        if (session.replayDropGuard) {
+          session.guardNoticeEmitted = true;
+          const { replayedTurns, expectedTurns } = session.replayDropGuard;
+          emit({
+            type: "session.notice",
+            sessionId: session.sessionId,
+            notice: {
+              id: "antigravity-rewind-replay-drop",
+              severity: "warning",
+              title: `Antigravity replayed ${replayedTurns} turn(s), fewer than the ${expectedTurns} previously recorded. Native rewind checkpoints are paused to preserve earlier checkpoints.`,
+            },
+          });
+        }
+      };
+
       const sessionRevertCapabilities = (session: SessionState): string[] => {
         const settings = deps.settingsStore.get();
-        if (!settings.enabled || !session.dbPath) return [];
+        if (!settings.enabled || !session.dbPath || session.splitBrainInfo) return [];
         const caps: string[] = [];
         if (advertisedCapSet.has("session.revert.conversation")) {
           caps.push("session.revert.conversation");
@@ -217,6 +261,10 @@ export function wrapProviderWithRewind(
         if (!session.conversationId) {
           session.conversationId = cid;
           session.dbPath = resolveConversationDbPath(cid, {
+            args: launchArgs,
+            env: session.env,
+          });
+          session.pbPath = resolveConversationPbPath(cid, {
             args: launchArgs,
             env: session.env,
           });
@@ -347,13 +395,35 @@ export function wrapProviderWithRewind(
         if (rawEvent.type === "session.ready") {
           const session = sessions.get(rawEvent.sessionId);
           if (session) {
+            const wasReplaying = session.isReplayingHistory;
+            const expectedTurns = session.expectedTurnCountBeforeReplay;
             session.isReplayingHistory = false;
+            session.expectedTurnCountBeforeReplay = 0;
             session.stagedCutoffTurnIndex = null;
             session.suppressingStagedReplay = false;
             const hasStaged = session.conversationId
               ? Boolean(stagedRewinds.get(session.conversationId))
               : false;
-            if (session.conversationId && !hasStaged) {
+            if (
+              wasReplaying &&
+              !hasStaged &&
+              expectedTurns > 0 &&
+              session.nextTurnIndex < expectedTurns
+            ) {
+              session.replayDropGuard = {
+                expectedTurns,
+                replayedTurns: session.nextTurnIndex,
+              };
+              console.warn(
+                "[antigravity-rewind] history replay returned fewer turns than recorded; preserving existing checkpoints:",
+                {
+                  conversationId: session.conversationId,
+                  expectedTurns,
+                  replayedTurns: session.nextTurnIndex,
+                  splitBrain: Boolean(session.splitBrainInfo),
+                },
+              );
+            } else if (session.conversationId && !hasStaged && !session.splitBrainInfo) {
               deps.store.updateLastKnownTurnCount(
                 session.conversationId,
                 session.nextTurnIndex,
@@ -507,6 +577,12 @@ export function wrapProviderWithRewind(
         const processed = handleEvent(remapped);
         if (processed) {
           emit(processed);
+          if (processed.type === "session.ready") {
+            const session = sessions.get(processed.sessionId);
+            if (session && (session.splitBrainInfo || session.replayDropGuard)) {
+              emitGuardNoticeIfNeeded(session);
+            }
+          }
         }
       });
 
@@ -673,42 +749,52 @@ export function wrapProviderWithRewind(
             await deps.store.withExclusiveLock(() =>
               restoreGitTree(session.cwd, gitTreeOid, gitHeadOid),
             );
-          } else if (input.scope === "conversation") {
-            if (!existsSync(session.dbPath)) {
-              throw new Error("Antigravity conversation database does not exist on disk");
-            }
-            const pinId = deps.store.pinManifest(checkpoint.manifest);
-            const rewoundText =
-              session.userMessageTextByTurnIndex.get(checkpoint.turnIndex) ?? null;
-            const replaced = stagedRewinds.set({
-              conversationId,
-              agentId: session.agentId,
-              workspaceId: session.workspaceId,
-              checkpointId: checkpoint.id,
-              targetTurnIndex: checkpoint.turnIndex,
-              pinId,
-              rewoundText,
-              stagedAt: new Date(deps.store.nowMs()).toISOString(),
-            });
-            if (replaced) {
-              deps.store.releasePinnedManifest(replaced.pinId);
-            }
           } else {
-            const existingStaged = stagedRewinds.delete(conversationId);
-            if (existingStaged) {
-              deps.store.releasePinnedManifest(existingStaged.pinId);
+            const splitBrain =
+              session.splitBrainInfo ??
+              (await inspectSplitBrainStorage(session.dbPath, session.pbPath));
+            if (splitBrain) {
+              session.splitBrainInfo = splitBrain;
+              emitGuardNoticeIfNeeded(session);
+              throw new SplitBrainStorageError(splitBrain);
             }
-            const gitTreeOid = checkpoint.gitTreeOid!;
-            const gitHeadOid = checkpoint.gitHeadOid;
-            await deps.store.commitConversationRestore({
-              conversationId,
-              checkpointId,
-              liveDbPath: session.dbPath,
-              cwd: session.cwd,
-              captureBackupGit: true,
-              settings,
-              beforeAtomicSwap: () => restoreGitTree(session.cwd, gitTreeOid, gitHeadOid),
-            });
+            if (input.scope === "conversation") {
+              if (!existsSync(session.dbPath)) {
+                throw new Error("Antigravity conversation database does not exist on disk");
+              }
+              const pinId = deps.store.pinManifest(checkpoint.manifest);
+              const rewoundText =
+                session.userMessageTextByTurnIndex.get(checkpoint.turnIndex) ?? null;
+              const replaced = stagedRewinds.set({
+                conversationId,
+                agentId: session.agentId,
+                workspaceId: session.workspaceId,
+                checkpointId: checkpoint.id,
+                targetTurnIndex: checkpoint.turnIndex,
+                pinId,
+                rewoundText,
+                stagedAt: new Date(deps.store.nowMs()).toISOString(),
+              });
+              if (replaced) {
+                deps.store.releasePinnedManifest(replaced.pinId);
+              }
+            } else {
+              const existingStaged = stagedRewinds.delete(conversationId);
+              if (existingStaged) {
+                deps.store.releasePinnedManifest(existingStaged.pinId);
+              }
+              const gitTreeOid = checkpoint.gitTreeOid!;
+              const gitHeadOid = checkpoint.gitHeadOid;
+              await deps.store.commitConversationRestore({
+                conversationId,
+                checkpointId,
+                liveDbPath: session.dbPath,
+                cwd: session.cwd,
+                captureBackupGit: true,
+                settings,
+                beforeAtomicSwap: () => restoreGitTree(session.cwd, gitTreeOid, gitHeadOid),
+              });
+            }
           }
 
           emit({
@@ -767,14 +853,34 @@ export function wrapProviderWithRewind(
             const dbPath = conversationId
               ? resolveConversationDbPath(conversationId, { args: launchArgs, env: mergedEnv })
               : null;
+            const pbPath = conversationId
+              ? resolveConversationPbPath(conversationId, { args: launchArgs, env: mergedEnv })
+              : null;
             const index = conversationId ? deps.store.loadSessionIndexSync(conversationId) : null;
             const isReplayingHistory = Boolean(conversationId && input.history === "replay");
             const staged = conversationId ? stagedRewinds.get(conversationId) : undefined;
             const stagedCutoffTurnIndex =
               isReplayingHistory && staged ? staged.targetTurnIndex : null;
+            const expectedTurnCountBeforeReplay =
+              isReplayingHistory && !staged && index ? index.lastKnownTurnCount : 0;
             const nextTurnIndex = !isReplayingHistory && index ? index.lastKnownTurnCount : 0;
-            const gitAvailable = await checkGit(input.config.cwd);
+            const [gitAvailable, splitBrainInfo] = await Promise.all([
+              checkGit(input.config.cwd),
+              dbPath && pbPath ? inspectSplitBrainStorage(dbPath, pbPath) : Promise.resolve(null),
+            ]);
             if (closed) throw new Error("Provider is closed.");
+
+            if (splitBrainInfo) {
+              console.warn(
+                "[antigravity-rewind] split-brain storage detected on session open; disabling rewind for session:",
+                {
+                  conversationId,
+                  dbPath: splitBrainInfo.dbPath,
+                  pbPath: splitBrainInfo.pbPath,
+                  pbBytes: splitBrainInfo.pbBytes,
+                },
+              );
+            }
 
             if (conversationId && staged) {
               stagedRewinds.updateAgentContext(conversationId, agentId, workspaceId);
@@ -791,8 +897,13 @@ export function wrapProviderWithRewind(
               lastPersistence: input.persistence,
               conversationId,
               dbPath,
+              pbPath,
               gitAvailable,
               isReplayingHistory,
+              expectedTurnCountBeforeReplay,
+              splitBrainInfo,
+              replayDropGuard: null,
+              guardNoticeEmitted: false,
               stagedCutoffTurnIndex,
               suppressingStagedReplay: false,
               nextTurnIndex,
@@ -878,6 +989,8 @@ export function wrapProviderWithRewind(
             if (
               session &&
               settings.enabled &&
+              !session.splitBrainInfo &&
+              !session.replayDropGuard &&
               session.conversationId &&
               session.dbPath &&
               existsSync(session.dbPath)
@@ -904,10 +1017,19 @@ export function wrapProviderWithRewind(
                 });
               } catch (error) {
                 if (closed) throw error;
-                console.warn(
-                  "[antigravity-rewind] pre-turn snapshot failed; continuing turn without checkpoint:",
-                  sanitizeErrorMessage(error, "unknown error"),
-                );
+                if (error instanceof SplitBrainStorageError) {
+                  session.splitBrainInfo = error.info;
+                  console.warn(
+                    "[antigravity-rewind] split-brain storage detected before turn; pausing checkpoints:",
+                    error.message,
+                  );
+                  emitGuardNoticeIfNeeded(session);
+                } else {
+                  console.warn(
+                    "[antigravity-rewind] pre-turn snapshot failed; continuing turn without checkpoint:",
+                    sanitizeErrorMessage(error, "unknown error"),
+                  );
+                }
               }
             }
 

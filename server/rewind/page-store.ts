@@ -13,11 +13,16 @@ import {
   assertValidSha256,
   rewindStoreRoot,
   safeJoin,
+  siblingPbPathForDb,
 } from "./paths";
 import {
   assertSafeDbHolders,
+  detectSplitBrainForStepCount,
+  inspectSplitBrainStorage,
   openReadOnlyDb,
   readSqlitePageSize,
+  readSqliteStepCount,
+  SplitBrainStorageError,
   unlinkIfExists,
   verifyDbIntegrity,
 } from "./sqlite-helpers";
@@ -262,7 +267,10 @@ export class PageRewindStore {
     }
   }
 
-  private async captureDbSnapshotUnlocked(liveDbPath: string): Promise<PageManifest> {
+  private async captureDbSnapshotUnlocked(
+    liveDbPath: string,
+    options: { rejectSplitBrain?: boolean } = {},
+  ): Promise<PageManifest> {
     if (!existsSync(liveDbPath)) {
       throw new Error("Antigravity conversation database does not exist on disk");
     }
@@ -284,6 +292,17 @@ export class PageRewindStore {
 
     try {
       await verifyDbIntegrity(tmpSnap, "quick");
+      if (options.rejectSplitBrain) {
+        const stepCount = readSqliteStepCount(tmpSnap);
+        const splitBrain = detectSplitBrainForStepCount(
+          liveDbPath,
+          siblingPbPathForDb(liveDbPath),
+          stepCount,
+        );
+        if (splitBrain) {
+          throw new SplitBrainStorageError(splitBrain);
+        }
+      }
       const handle = await open(tmpSnap, "r");
       try {
         const header = Buffer.alloc(18);
@@ -333,7 +352,9 @@ export class PageRewindStore {
 
   async capturePreTurnSnapshot(liveDbPath: string): Promise<{ pinId: string; manifest: PageManifest }> {
     return this.withExclusiveLock(async () => {
-      const manifest = await this.captureDbSnapshotUnlocked(liveDbPath);
+      const manifest = await this.captureDbSnapshotUnlocked(liveDbPath, {
+        rejectSplitBrain: true,
+      });
       const pinId = randomUUID();
       this.pinnedManifests.set(pinId, manifest);
       return { pinId, manifest };
@@ -532,6 +553,20 @@ export class PageRewindStore {
 
       const stagingPath = await this.stageAndVerifyRestoreUnlocked(target.manifest, input.liveDbPath);
       try {
+        const pbPath = siblingPbPathForDb(input.liveDbPath);
+        const stagedSplitBrain = detectSplitBrainForStepCount(
+          input.liveDbPath,
+          pbPath,
+          readSqliteStepCount(stagingPath),
+        );
+        if (stagedSplitBrain) {
+          throw new SplitBrainStorageError(stagedSplitBrain);
+        }
+        const liveSplitBrain = await inspectSplitBrainStorage(input.liveDbPath, pbPath);
+        if (liveSplitBrain) {
+          throw new SplitBrainStorageError(liveSplitBrain);
+        }
+
         // Capture pre-revert safety backup before mutating disk files or DB.
         const backupManifest = await this.captureDbSnapshotUnlocked(input.liveDbPath);
         const backupGit =

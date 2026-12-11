@@ -1599,3 +1599,402 @@ test("staged conversation rewind defers DB mutation until prompt, supports cance
   }
 });
 
+test("split-brain guard detects non-empty .pb alongside 0-step .db on live prompt, resume, and restore", async () => {
+  const fx = createEnvFixture();
+  try {
+    const convId = "55555555-6666-4777-8888-999999999999";
+    const dbPath = join(fx.convDir, `${convId}.db`);
+    const pbPath = join(fx.convDir, `${convId}.pb`);
+    assert.equal(mod.resolveConversationPbPath(convId, { env: fx.env }), pbPath);
+
+    // Create a hollow 0-step SQLite DB (exactly like agy after schema-init lock failure).
+    const db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA page_size = 32768;");
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, data TEXT NOT NULL);");
+
+    let nowMs = 1_765_000_000_000;
+    const settingsState = { ...mod.REWIND_DEFAULTS, captureGitCheckpoints: false };
+    const settingsStore = {
+      get: () => settingsState,
+      ready: async () => settingsState,
+      onChange: () => () => {},
+      dispose: () => {},
+    };
+    const store = new mod.PageRewindStore({ env: fx.env, now: () => nowMs });
+
+    let emitInner = () => {};
+    let turnNum = 0;
+    const fakeInner = {
+      id: "better-paseo-antigravity",
+      label: "Better Paseo Antigravity",
+      async connect() {
+        return {
+          version: 1,
+          capabilities: ["prompt.message", "session.persistence", "request.cancel"],
+          onEvent(listener) {
+            emitInner = listener;
+            return () => {
+              emitInner = () => {};
+            };
+          },
+          async send(input) {
+            if (input.type === "session.open") {
+              emitInner({
+                type: "session.opened",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+                capabilities: ["prompt.message", "session.persistence"],
+                restoration: "core",
+                persistence: { version: 1, data: { sessionId: convId } },
+                cwd: input.config.cwd,
+              });
+              emitInner({
+                type: "session.ready",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+              });
+              return;
+            }
+            if (input.type === "session.prompt") {
+              turnNum += 1;
+              // Simulate agy falling back to .pb on Turn 0 while leaving .db at 0 steps.
+              writeFileSync(pbPath, Buffer.from(`proto-payload-turn-${turnNum}`));
+              emitInner({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: input.prompt.clientMessageId,
+                  clientMessageId: input.prompt.clientMessageId,
+                  text: input.prompt.input.content[0].text,
+                },
+              });
+              emitInner({
+                type: "session.prompt_result",
+                sessionId: input.sessionId,
+                clientMessageId: input.prompt.clientMessageId,
+                result: { type: "turn", turnId: `t-${turnNum}` },
+              });
+              emitInner({ type: "session.turn", sessionId: input.sessionId, turnId: `t-${turnNum}`, state: "started" });
+              emitInner({ type: "session.turn", sessionId: input.sessionId, turnId: `t-${turnNum}`, state: "completed" });
+            }
+          },
+          async close() {},
+        };
+      },
+    };
+
+    const wrapped = mod.wrapProviderWithRewind(fakeInner, { store, settingsStore });
+    const events = [];
+    const waitForRequestReply = async (requestId, timeoutMs = 5000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const found = events.find((e) => e.requestId === requestId);
+        if (found) return found;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return undefined;
+    };
+
+    const conn = await wrapped.connect({
+      launch: { command: "/bin/true", args: ["acp"], env: fx.env },
+      versions: [1],
+      capabilities: [
+        "prompt.message",
+        "session.persistence",
+        "session.revert.conversation",
+        "session.revert.both",
+      ],
+    });
+    conn.onEvent((e) => events.push(e));
+
+    // 1. Fresh session: .pb does not exist yet on Turn 0 -> Turn 0 captures 0-step DB, then writes .pb.
+    await conn.send({
+      type: "session.open",
+      requestId: "sb-open-1",
+      sessionId: "sb-sess-1",
+      config: { cwd: fx.cwdDir, env: {} },
+      history: "skip",
+    });
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "sb-sess-1",
+      prompt: {
+        clientMessageId: "sb-c0",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Turn 0 in pb" }] },
+      },
+    });
+    await store.waitForIdle();
+    const cp0 = store.findActiveCheckpoint(convId, 0);
+    assert.ok(cp0, "Turn 0 captured before .pb existed");
+
+    // 2. Turn 1: .pb now exists while .db STILL has 0 steps -> guard skips checkpoint & emits warning notice!
+    events.length = 0;
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "sb-sess-1",
+      prompt: {
+        clientMessageId: "sb-c1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Turn 1 in pb" }] },
+      },
+    });
+    await store.waitForIdle();
+    const t1User = events.find((e) => e.type === "timeline.item" && e.item.type === "user_message");
+    assert.equal(t1User?.item.revertToken?.kind, "antigravity-rewind-missing");
+    assert.equal(store.findActiveCheckpoint(convId, 1), null, "must not bind hollow Turn 1 checkpoint");
+    const sbNotice = events.find((e) => e.type === "session.notice" && e.notice.severity === "warning");
+    assert.ok(sbNotice, "expected split-brain warning session.notice");
+    assert.match(sbNotice.notice.title, /split-brain/i);
+
+    // Attempting session.revert on the split-brain session fails cleanly.
+    await conn.send({
+      type: "session.revert",
+      requestId: "sb-rev-1",
+      sessionId: "sb-sess-1",
+      token: { kind: "antigravity-rewind", conversationId: convId, checkpointId: cp0.id, turnIndex: 0 },
+      scope: "conversation",
+    });
+    const revFail = await waitForRequestReply("sb-rev-1");
+    assert.equal(revFail?.type, "request.failed");
+    assert.match(revFail.error.message, /split-brain/i);
+
+    // 3. Resume session with persistence: detects split-brain on open, omits revert caps, preserves lastKnownTurnCount, emits notice.
+    events.length = 0;
+    await conn.send({
+      type: "session.open",
+      requestId: "sb-open-resume",
+      sessionId: "sb-sess-resume",
+      config: { cwd: fx.cwdDir, env: {} },
+      persistence: { version: 1, data: { sessionId: convId } },
+      history: "replay",
+    });
+    const resumedOpened = events.find((e) => e.type === "session.opened");
+    assert.equal(
+      resumedOpened.capabilities.includes("session.revert.conversation"),
+      false,
+      "split-brain resumed session must not advertise conversation revert",
+    );
+    const resumeNotice = events.find((e) => e.type === "session.notice" && e.notice.severity === "warning");
+    assert.ok(resumeNotice, "expected split-brain warning notice on resume");
+    assert.equal(
+      store.loadSessionIndexSync(convId).lastKnownTurnCount,
+      1,
+      "resume into hollow DB must not zero out lastKnownTurnCount",
+    );
+
+    // 4. Direct commitConversationRestore also refuses restoring a 0-step checkpoint while .pb exists.
+    db.close();
+    await assert.rejects(
+      () =>
+        store.commitConversationRestore({
+          conversationId: convId,
+          checkpointId: cp0.id,
+          liveDbPath: dbPath,
+          cwd: fx.cwdDir,
+          settings: settingsState,
+        }),
+      /split-brain/i,
+    );
+
+    // 5. Once .db has real steps (>0) even with stale .pb present, snapshots & restores work normally.
+    const dbRecovered = new DatabaseSync(dbPath);
+    dbRecovered.prepare("INSERT INTO steps (idx, data) VALUES (0, 'post-reset-0')").run();
+    const capRecovered = await store.capturePreTurnSnapshot(dbPath);
+    const cpRecovered = store.bindActiveCheckpointSync(
+      convId,
+      {
+        turnIndex: 1,
+        promptText: "Post-reset turn",
+        createdAt: new Date(nowMs + 5000).toISOString(),
+        gitTreeOid: null,
+        gitHeadOid: null,
+        manifest: capRecovered.manifest,
+      },
+      capRecovered.pinId,
+      settingsState,
+    );
+    dbRecovered.prepare("INSERT INTO steps (idx, data) VALUES (1, 'post-reset-1')").run();
+    dbRecovered.close();
+    await store.waitForIdle();
+
+    const restored = await store.commitConversationRestore({
+      conversationId: convId,
+      checkpointId: cpRecovered.id,
+      liveDbPath: dbPath,
+      cwd: fx.cwdDir,
+      settings: settingsState,
+    });
+    assert.equal(restored.restored.id, cpRecovered.id);
+    assert.equal(readStepCountAndLast(dbPath).count, 1);
+
+    await conn.close();
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("replay turn-count drop guard preserves lastKnownTurnCount and prior checkpoints when unstaged replay returns fewer turns", async () => {
+  const fx = createEnvFixture();
+  try {
+    const convId = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const dbPath = join(fx.convDir, `${convId}.db`);
+    const db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA page_size = 32768;");
+    db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, val TEXT NOT NULL);");
+    db.prepare("INSERT INTO steps (idx, val) VALUES (0, 'step-0')").run();
+
+    const settingsState = { ...mod.REWIND_DEFAULTS, captureGitCheckpoints: false };
+    const settingsStore = {
+      get: () => settingsState,
+      ready: async () => settingsState,
+      onChange: () => () => {},
+      dispose: () => {},
+    };
+    const store = new mod.PageRewindStore({ env: fx.env });
+
+    let emitInner = () => {};
+    let turnNum = 0;
+    const fakeInner = {
+      id: "better-paseo-antigravity",
+      label: "Better Paseo Antigravity",
+      async connect() {
+        return {
+          version: 1,
+          capabilities: ["prompt.message", "session.persistence", "request.cancel"],
+          onEvent(listener) {
+            emitInner = listener;
+            return () => {
+              emitInner = () => {};
+            };
+          },
+          async send(input) {
+            if (input.type === "session.open") {
+              // On replay, emit ZERO user_message items (simulating an unexpected empty replay).
+              emitInner({
+                type: "session.opened",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+                capabilities: ["prompt.message", "session.persistence"],
+                restoration: "core",
+                persistence: { version: 1, data: { sessionId: convId } },
+                cwd: input.config.cwd,
+              });
+              emitInner({
+                type: "session.ready",
+                requestId: input.requestId,
+                sessionId: input.sessionId,
+              });
+              return;
+            }
+            if (input.type === "session.prompt") {
+              turnNum += 1;
+              db.prepare("INSERT OR REPLACE INTO steps (idx, val) VALUES (?, ?)").run(turnNum, `val-${turnNum}`);
+              emitInner({
+                type: "timeline.item",
+                sessionId: input.sessionId,
+                item: {
+                  type: "user_message",
+                  id: input.prompt.clientMessageId,
+                  clientMessageId: input.prompt.clientMessageId,
+                  text: input.prompt.input.content[0].text,
+                },
+              });
+              emitInner({
+                type: "session.prompt_result",
+                sessionId: input.sessionId,
+                clientMessageId: input.prompt.clientMessageId,
+                result: { type: "turn", turnId: `rt-${turnNum}` },
+              });
+              emitInner({ type: "session.turn", sessionId: input.sessionId, turnId: `rt-${turnNum}`, state: "started" });
+              emitInner({ type: "session.turn", sessionId: input.sessionId, turnId: `rt-${turnNum}`, state: "completed" });
+            }
+          },
+          async close() {},
+        };
+      },
+    };
+
+    const wrapped = mod.wrapProviderWithRewind(fakeInner, { store, settingsStore });
+    const events = [];
+    const conn = await wrapped.connect({
+      launch: { command: "/bin/true", args: ["acp"], env: fx.env },
+      versions: [1],
+      capabilities: ["prompt.message", "session.persistence", "session.revert.conversation"],
+    });
+    conn.onEvent((e) => events.push(e));
+
+    // Record 2 live turns -> lastKnownTurnCount = 2, active checkpoints 0 and 1.
+    await conn.send({
+      type: "session.open",
+      requestId: "rd-open-1",
+      sessionId: "rd-sess-1",
+      config: { cwd: fx.cwdDir, env: {} },
+      history: "skip",
+    });
+    for (let i = 0; i < 2; i += 1) {
+      await conn.send({
+        type: "session.prompt",
+        sessionId: "rd-sess-1",
+        prompt: {
+          clientMessageId: `rd-c-${i}`,
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: `Live turn ${i}` }] },
+        },
+      });
+    }
+    await store.waitForIdle();
+    const cp0Before = store.findActiveCheckpoint(convId, 0);
+    const cp1Before = store.findActiveCheckpoint(convId, 1);
+    assert.ok(cp0Before && cp1Before);
+    assert.equal(store.loadSessionIndexSync(convId).lastKnownTurnCount, 2);
+
+    // Reopen with history: "replay" where inner replays 0 turns -> guard must preserve index & checkpoints!
+    events.length = 0;
+    await conn.send({
+      type: "session.open",
+      requestId: "rd-open-replay",
+      sessionId: "rd-sess-replay",
+      config: { cwd: fx.cwdDir, env: {} },
+      persistence: { version: 1, data: { sessionId: convId } },
+      history: "replay",
+    });
+    await store.waitForIdle();
+
+    assert.equal(
+      store.loadSessionIndexSync(convId).lastKnownTurnCount,
+      2,
+      "empty unstaged replay must not clobber lastKnownTurnCount to 0",
+    );
+    const dropNotice = events.find((e) => e.type === "session.notice" && e.notice.severity === "warning");
+    assert.ok(dropNotice, "expected warning notice on unexpected replay turn-count drop");
+
+    // Sending a prompt in the degraded session must NOT clobber cp0/cp1 at turnIndex 0!
+    events.length = 0;
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "rd-sess-replay",
+      prompt: {
+        clientMessageId: "rd-c-after-drop",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Prompt after empty replay" }] },
+      },
+    });
+    await store.waitForIdle();
+
+    const afterUser = events.find((e) => e.type === "timeline.item" && e.item.type === "user_message");
+    assert.equal(afterUser?.item.revertToken?.kind, "antigravity-rewind-missing");
+    assert.equal(store.findActiveCheckpoint(convId, 0)?.id, cp0Before.id, "cp0 must remain intact");
+    assert.equal(store.findActiveCheckpoint(convId, 1)?.id, cp1Before.id, "cp1 must remain intact");
+    assert.equal(store.loadSessionIndexSync(convId).lastKnownTurnCount, 2);
+
+    db.close();
+    await conn.close();
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+

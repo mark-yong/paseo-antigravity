@@ -1,5 +1,5 @@
-import { existsSync, realpathSync } from "node:fs";
-import { readdir, readFile, readlink, unlink } from "node:fs/promises";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { readdir, readFile, readlink, stat, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -7,6 +7,25 @@ export interface DbHolder {
   pid: number;
   kind: "agy-acp" | "other";
   exe: string;
+}
+
+export interface SplitBrainStorageInfo {
+  dbPath: string;
+  pbPath: string;
+  pbBytes: number;
+  dbStepCount: 0;
+}
+
+export class SplitBrainStorageError extends Error {
+  readonly info: SplitBrainStorageInfo;
+
+  constructor(info: SplitBrainStorageInfo) {
+    super(
+      `Antigravity split-brain storage detected: ${basename(info.pbPath)} (${info.pbBytes} bytes) exists alongside a 0-step SQLite DB (${basename(info.dbPath)})`,
+    );
+    this.name = "SplitBrainStorageError";
+    this.info = info;
+  }
 }
 
 const DEFAULT_SQLITE_PAGE_SIZE = 32_768;
@@ -25,6 +44,80 @@ export function openReadOnlyDb(dbPath: string): DatabaseSync {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   db.exec("PRAGMA busy_timeout = 5000");
   return db;
+}
+
+/**
+ * Returns the row count of the `steps` table, or `null` if the table is absent.
+ * Does not touch WAL/SHM sidecars.
+ */
+export function readSqliteStepCount(dbPath: string): number | null {
+  const db = openReadOnlyDb(dbPath);
+  try {
+    const table = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps' LIMIT 1")
+      .get();
+    if (!table) return null;
+    const row = db.prepare("SELECT COUNT(*) AS count FROM steps").get() as
+      | { count?: unknown }
+      | undefined;
+    const count = Number(row?.count);
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  } finally {
+    db.close();
+  }
+}
+
+export function detectSplitBrainForStepCount(
+  dbPath: string,
+  pbPath: string | null,
+  dbStepCount: number | null,
+): SplitBrainStorageInfo | null {
+  if (dbStepCount !== 0 || !pbPath) return null;
+  try {
+    const pbStat = statSync(pbPath);
+    if (!pbStat.isFile() || pbStat.size <= 0) return null;
+    return {
+      dbPath,
+      pbPath,
+      pbBytes: pbStat.size,
+      dbStepCount: 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detects Antigravity's split-brain creation failure where a non-empty `.pb`
+ * trajectory file exists alongside a hollow 0-step `.db` file.
+ * Fast-paths without opening SQLite unless a non-empty sibling `.pb` exists.
+ */
+export async function inspectSplitBrainStorage(
+  dbPath: string,
+  pbPath: string | null,
+): Promise<SplitBrainStorageInfo | null> {
+  if (!pbPath || !existsSync(pbPath) || !existsSync(dbPath)) return null;
+  let pbBytes = 0;
+  try {
+    const pbStat = await stat(pbPath);
+    if (!pbStat.isFile() || pbStat.size <= 0) return null;
+    pbBytes = pbStat.size;
+  } catch {
+    return null;
+  }
+
+  try {
+    const stepCount = readSqliteStepCount(dbPath);
+    if (stepCount !== 0) return null;
+    return {
+      dbPath,
+      pbPath,
+      pbBytes,
+      dbStepCount: 0,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
