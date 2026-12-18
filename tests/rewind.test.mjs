@@ -74,6 +74,8 @@ esbuild.buildSync({
   nodePaths: [nodeModulesAlias],
 });
 
+symlinkSync(join(pluginRoot, "tests/fixture.mjs"), join(bundleDir, "fixture.mjs"));
+
 const mod = await import(serverBundlePath);
 const clientPillMod = await import(clientBundlePath);
 await import(contributeBundlePath);
